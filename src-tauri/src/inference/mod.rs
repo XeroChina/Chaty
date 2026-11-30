@@ -15,6 +15,7 @@ pub mod llama_sidecar;
 pub use llama::llama_backend_pub;
 pub mod mlx;
 pub mod mock;
+pub mod ollama;
 pub mod sd;
 
 use std::sync::atomic::AtomicBool;

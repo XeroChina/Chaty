@@ -639,6 +639,8 @@ pub fn run() {
             runtimes::runtimes_set_auto,
             runtimes::runtimes_auto_pass,
             commands::list_models,
+            commands::ollama_models,
+            commands::import_ollama_models,
             commands::delete_model_file,
             commands::open_models_dir,
             commands::get_models_root,

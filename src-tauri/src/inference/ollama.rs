@@ -1,0 +1,561 @@
+//! The local Ollama server as one more chat backend.
+//!
+//! Ollama runs its own llama.cpp under an HTTP API and keeps its models in its
+//! own store, so a "load" here is a handshake — the server reads the weights in
+//! on its first request — and [`GenParams`] maps onto the request's `options`
+//! and no further. The point is the models already pulled into Ollama, not
+//! speed: the same weights run at the same rate either way.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{bail, Result};
+use async_trait::async_trait;
+use base64::Engine as _;
+use serde_json::{json, Value};
+use tauri::ipc::Channel;
+
+use super::{ChatMessage, GenRequest, GenStats, InferenceBackend, ModelInfo, Role, StreamEvent};
+
+/// Where the Ollama server answers: `OLLAMA_HOST` — the server's own variable —
+/// or the default local one. Either may be a bare `host:port`.
+pub fn host() -> String {
+    let raw = std::env::var("OLLAMA_HOST").unwrap_or_default();
+    let clean = raw.trim().trim_end_matches('/').to_string();
+    if clean.is_empty() {
+        "http://127.0.0.1:11434".to_string()
+    } else if clean.contains("://") {
+        clean
+    } else {
+        format!("http://{clean}")
+    }
+}
+
+/// A chat model the server holds, as the picker shows it.
+pub struct OllamaModel {
+    pub name: String,
+    pub size_mb: Option<u64>,
+    pub params_b: Option<f64>,
+    pub quant: Option<String>,
+    pub vision: bool,
+    pub thinking: bool,
+    pub tools: bool,
+}
+
+/// The chat models on the server. An embedding model answers nothing when
+/// spoken to and is never listed.
+pub async fn list(host: &str) -> Result<Vec<OllamaModel>> {
+    let client = reqwest::Client::builder().connect_timeout(Duration::from_millis(800)).build()?;
+    let tags: Value = client
+        .get(format!("{host}/api/tags"))
+        .send()
+        .await
+        .map_err(net_err)?
+        .error_for_status()
+        .map_err(net_err)?
+        .json()
+        .await
+        .map_err(net_err)?;
+    let mut out = Vec::new();
+    for m in tags["models"].as_array().into_iter().flatten() {
+        let name = m["name"].as_str().unwrap_or_default().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let caps = capabilities(&client, host, &name).await.unwrap_or_default();
+        if !caps.is_empty() && !caps.iter().any(|c| c == "completion" || c == "generate") {
+            continue;
+        }
+        let details = &m["details"];
+        out.push(OllamaModel {
+            name,
+            size_mb: m["size"].as_u64().map(|s| s / (1024 * 1024)),
+            params_b: params_billions(details["parameter_size"].as_str()),
+            quant: details["quantization_level"].as_str().map(|s| s.to_string()),
+            vision: caps.iter().any(|c| c == "vision"),
+            thinking: caps.iter().any(|c| c == "thinking"),
+            tools: caps.iter().any(|c| c == "tools"),
+        });
+    }
+    Ok(out)
+}
+
+/// What `/api/show` says the model can do. Newer servers only: an older one
+/// answers without the key, read as "nothing known, assume chat".
+async fn capabilities(client: &reqwest::Client, host: &str, name: &str) -> Result<Vec<String>> {
+    let show: Value = client
+        .post(format!("{host}/api/show"))
+        .json(&json!({ "model": name }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    Ok(show["capabilities"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c.as_str().map(|s| s.to_string()))
+        .collect())
+}
+
+/// "4.4B" / "2B" / "447M" → billions.
+fn params_billions(raw: Option<&str>) -> Option<f64> {
+    let s = raw?.trim();
+    let (num, scale) = match s.chars().last()?.to_ascii_lowercase() {
+        'b' => (&s[..s.len() - 1], 1.0),
+        'm' => (&s[..s.len() - 1], 0.001),
+        _ => (s, 1.0),
+    };
+    num.trim().parse::<f64>().ok().map(|v| v * scale)
+}
+
+fn net_err(e: reqwest::Error) -> anyhow::Error {
+    anyhow::anyhow!(trf!("无法连接 Ollama 服务:{e}", "could not reach the Ollama server: {e}"))
+}
+
+/// The server's own error text ("model 'x' not found"), when it sends one.
+fn server_error(status: u16, body: &str) -> String {
+    let text = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v["error"].as_str().map(|s| s.to_string()))
+        .unwrap_or_else(|| body.trim().to_string());
+    if text.is_empty() {
+        trf!("Ollama 返回错误 {status}", "the Ollama server answered {status}")
+    } else {
+        text
+    }
+}
+
+/// A model served by the local Ollama server. The server owns its memory —
+/// loading is a handshake, unloading is nothing — and every tuning knob beyond
+/// the request `options` lives server-side.
+pub struct OllamaBackend {
+    host: String,
+    model: String,
+    client: reqwest::Client,
+}
+
+impl OllamaBackend {
+    /// Verify `name` is on the server and describe it. Nothing is read into
+    /// memory here; the server does that on the first request.
+    pub async fn load(host: &str, name: &str) -> Result<(Self, ModelInfo)> {
+        let found = list(host).await?.into_iter().find(|m| m.name == name);
+        let Some(m) = found else {
+            bail!(trf!("Ollama 上没有名为 {name} 的模型", "no model named {name} on the Ollama server"));
+        };
+        let info = ModelInfo {
+            name: name.to_string(),
+            path: format!("ollama:{name}"),
+            backend: "ollama".into(),
+            loaded: true,
+            size_mb: m.size_mb,
+            params_b: m.params_b,
+            quant: m.quant,
+            model_name: Some(name.to_string()),
+            has_chat_template: true,
+            supports_thinking: m.thinking,
+            supports_tools: m.tools,
+            multimodal: m.vision,
+            vision_ready: m.vision,
+            multi_image: true,
+            kind: "chat".into(),
+            ..Default::default()
+        };
+        let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(3)).build()?;
+        Ok((Self { host: host.to_string(), model: name.to_string(), client }, info))
+    }
+
+    /// The `/api/chat` request body. The chat template on the server renders
+    /// the messages — `reasoning_content` is no field it reads, so a turn's
+    /// thinking stays off the wire.
+    fn body(&self, req: &GenRequest, stream: bool) -> Value {
+        let p = &req.params;
+        let mut options = json!({
+            "temperature": p.temperature,
+            "top_p": p.top_p,
+            "num_predict": p.max_tokens,
+            "repeat_penalty": p.repeat_penalty,
+        });
+        if p.top_k > 0 {
+            options["top_k"] = json!(p.top_k);
+        }
+        if p.min_p > 0.0 {
+            options["min_p"] = json!(p.min_p);
+        }
+        if !p.stop.is_empty() {
+            options["stop"] = json!(p.stop);
+        }
+        if let Some(seed) = p.seed {
+            options["seed"] = json!(seed);
+        }
+        let mut body = json!({ "model": self.model, "stream": stream, "options": options });
+        // `think` is the server's own switch: false closes thinking down, an
+        // effort string (GPT-OSS and kin) runs it lighter or harder.
+        if let Some(effort) = p.effort.as_deref().filter(|e| !e.is_empty()) {
+            body["think"] = json!(effort);
+        } else if p.think == Some(false) {
+            body["think"] = json!(false);
+        }
+        body["messages"] = Value::Array(req.messages.iter().map(wire_message).collect());
+        body
+    }
+}
+
+/// One message as the server's API reads it — with the pictures, for a vision
+/// model, as the base64 it wants.
+fn wire_message(m: &ChatMessage) -> Value {
+    let mut out = json!({
+        "role": match m.role {
+            Role::System => "system",
+            Role::User => "user",
+            Role::Assistant => "assistant",
+            Role::Tool => "tool",
+        },
+        "content": m.content,
+    });
+    let images: Vec<String> = m
+        .images
+        .iter()
+        .filter_map(|p| std::fs::read(p).ok())
+        .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
+        .collect();
+    if !images.is_empty() {
+        out["images"] = json!(images);
+    }
+    out
+}
+
+#[async_trait]
+impl InferenceBackend for OllamaBackend {
+    fn name(&self) -> &str {
+        "ollama"
+    }
+
+    async fn generate(&self, req: GenRequest, sink: Channel<StreamEvent>, cancel: Arc<AtomicBool>) -> Result<()> {
+        // Errors go back as the return value — the command layer puts them on
+        // the stream, exactly once, same as the sidecar engines.
+        let resp = self
+            .client
+            .post(format!("{}/api/chat", self.host))
+            .json(&self.body(&req, true))
+            .send()
+            .await
+            .map_err(net_err)?;
+        if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            bail!(server_error(status, &resp.text().await.unwrap_or_default()));
+        }
+        let mut resp = resp;
+        let _ = sink.send(StreamEvent::Started);
+
+        let mut stats = GenStats {
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            tokens_per_second: 0.0,
+            stop_reason: "eos".into(),
+            reused: 0,
+        };
+        // A thinking model answers in a field of its own; the reply's text
+        // keeps it in the ` 0.
+        let mut in_think = false;
+        let mut pending: Vec<u8> = Vec::new();
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                // Dropping the response closes the connection, which is how
+                // the server is told to stop generating.
+                stats.stop_reason = "cancelled".into();
+                break;
+            }
+            let chunk = match resp.chunk().await {
+                Ok(Some(c)) => c,
+                Ok(None) => break,
+                Err(e) => return Err(net_err(e)),
+            };
+            pending.extend_from_slice(&chunk);
+            while let Some(nl) = pending.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = pending.drain(..=nl).collect();
+                let line = String::from_utf8_lossy(&line);
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let Ok(ev) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                if let Some(thinking) = ev["message"]["thinking"].as_str().filter(|s| !s.is_empty()) {
+                    if !in_think {
+                        let _ = sink.send(StreamEvent::Token { text: "\n".into() });
+                        in_think = true;
+                    }
+                    let _ = sink.send(StreamEvent::Token { text: thinking.to_string() });
+                }
+                if let Some(text) = ev["message"]["content"].as_str().filter(|s| !s.is_empty()) {
+                    if in_think {
+                        let _ = sink.send(StreamEvent::Token { text: "\n\n".into() });
+                        in_think = false;
+                    }
+                    let _ = sink.send(StreamEvent::Token { text: text.to_string() });
+                }
+                if ev["done"].as_bool().unwrap_or(false) {
+                    stats.prompt_tokens = ev["prompt_eval_count"].as_u64().unwrap_or(0) as u32;
+                    stats.completion_tokens = ev["eval_count"].as_u64().unwrap_or(0) as u32;
+                    let secs = ev["eval_duration"].as_u64().unwrap_or(0) as f64 / 1e9;
+                    if secs > 0.0 {
+                        stats.tokens_per_second = stats.completion_tokens as f64 as f32 / secs as f32;
+                    }
+                    stats.stop_reason = match ev["done_reason"].as_str() {
+                        Some("length") => "length".into(),
+                        Some("unload") => "cancelled".into(),
+                        _ => "eos".into(),
+                    };
+                }
+            }
+        }
+        if in_think {
+            let _ = sink.send(StreamEvent::Token { text: "\n\n".into() });
+        }
+        let _ = sink.send(StreamEvent::Done { stats });
+        Ok(())
+    }
+
+    async fn generate_collect(&self, req: GenRequest, cancel: Arc<AtomicBool>) -> Result<String> {
+        if cancel.load(Ordering::SeqCst) {
+            bail!(trf!("已取消", "cancelled"));
+        }
+        let resp = self
+            .client
+            .post(format!("{}/api/chat", self.host))
+            .json(&self.body(&req, false))
+            .send()
+            .await
+            .map_err(net_err)?;
+        if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            bail!(server_error(status, &resp.text().await.unwrap_or_default()));
+        }
+        let ev: Value = resp.json().await.map_err(net_err)?;
+        Ok(ev["message"]["content"].as_str().unwrap_or_default().to_string())
+    }
+}
+
+// ---- the store on disk: reusing what Ollama already downloaded ------------
+
+/// A chat model in Ollama's store, read from its manifest.
+pub struct StoredModel {
+    /// As Ollama prints it: "maternion/minicpm5:2b".
+    pub name: String,
+    pub model_blob: PathBuf,
+    /// The vision projector, when the model has one.
+    pub projector_blob: Option<PathBuf>,
+    pub size_bytes: u64,
+    pub vision: bool,
+}
+
+/// Ollama's model directory: its own `OLLAMA_MODELS`, else `~/.ollama`.
+pub fn store_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var("OLLAMA_MODELS")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+    {
+        let p = PathBuf::from(dir);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).ok()?;
+    let p = PathBuf::from(home).join(".ollama");
+    p.is_dir().then_some(p)
+}
+
+/// The blob a manifest's digest names: `sha256:abc` → `blobs/sha256-abc`.
+fn blob_path(root: &Path, digest: &str) -> PathBuf {
+    root.join("models").join("blobs").join(digest.replacen(':', "-", 1))
+}
+
+/// Every chat model in the store. Both manifest layouts (`manifests/` and
+/// `manifests-v2/`) are read and deduplicated by name.
+pub fn scan_store() -> Vec<StoredModel> {
+    let Some(root) = store_dir() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let models = root.join("models");
+    for layout in ["manifests", "manifests-v2"] {
+        collect_manifests(&models.join(layout), &root, &mut out, &mut seen);
+    }
+    out
+}
+
+fn collect_manifests(dir: &Path, root: &Path, out: &mut Vec<StoredModel>, seen: &mut HashSet<String>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_manifests(&path, root, out, seen);
+        } else if let Some(m) = parse_manifest(&path, root) {
+            if seen.insert(m.name.clone()) {
+                out.push(m);
+            }
+        }
+    }
+}
+
+/// One manifest: the weights blob, the projector blob if any. A model with no
+/// chat-template layer is not a chat model — Ollama's embedding models carry
+/// weights only, so they are skipped.
+fn parse_manifest(path: &Path, root: &Path) -> Option<StoredModel> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    let mut model_blob = None;
+    let mut projector_blob = None;
+    let mut has_template = false;
+    let mut size = 0u64;
+    for layer in v["layers"].as_array()? {
+        let digest = layer["digest"].as_str().unwrap_or_default();
+        if digest.is_empty() {
+            continue;
+        }
+        let blob = blob_path(root, digest);
+        match layer["mediaType"].as_str().unwrap_or_default() {
+            "application/vnd.ollama.image.model" => {
+                size = layer["size"].as_u64().unwrap_or(0);
+                model_blob = Some(blob);
+            }
+            "application/vnd.ollama.image.projector" => projector_blob = Some(blob),
+            "application/vnd.ollama.image.template" => has_template = true,
+            _ => {}
+        }
+    }
+    let model_blob = model_blob?;
+    if !has_template {
+        return None;
+    }
+    Some(StoredModel {
+        name: manifest_name(path)?,
+        vision: projector_blob.is_some(),
+        model_blob,
+        projector_blob,
+        size_bytes: size,
+    })
+}
+
+/// `…/manifests/<registry>/<namespace>/<name>/<tag>` → `<namespace>/<name>:<tag>`,
+/// the default `library` namespace dropped, as Ollama prints it.
+fn manifest_name(path: &Path) -> Option<String> {
+    let tag = path.file_name()?.to_str()?;
+    let name = path.parent()?.file_name()?.to_str()?;
+    let ns = path.parent()?.parent()?.file_name()?.to_str()?;
+    let base = if ns.eq_ignore_ascii_case("library") {
+        name.to_string()
+    } else {
+        format!("{ns}/{name}")
+    };
+    Some(format!("{base}:{tag}"))
+}
+
+/// A model tag as a folder name: Windows has no `:` or `/`.
+fn folder_name(name: &str) -> String {
+    name.chars()
+        .map(|c| if matches!(c, ':' | '/' | '\\' | '<' | '>' | '"' | '|' | '?' | '*') { '-' } else { c })
+        .collect()
+}
+
+/// Link one stored model into `dest` as `<folder>/<folder>.gguf` (plus
+/// `mmproj.gguf` when there is a projector) — the layout the built-in llama.cpp
+/// engine and the picker both read. Hard links, so nothing is copied and no
+/// second copy sits on disk; a cross-volume destination falls back to a copy.
+/// `Ok(None)` when an earlier import already put it there.
+pub fn import_one(m: &StoredModel, dest: &Path) -> Result<Option<PathBuf>> {
+    let folder = folder_name(&m.name);
+    let dir = dest.join(&folder);
+    let main = dir.join(format!("{folder}.gguf"));
+    if main.exists() {
+        return Ok(None);
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| {
+        anyhow::anyhow!(trf!(
+            "无法创建模型文件夹 {}:{e}",
+            "could not create the model folder {}: {e}",
+            dir.display()
+        ))
+    })?;
+    link_or_copy(&m.model_blob, &main)?;
+    if let Some(projector) = &m.projector_blob {
+        let target = dir.join("mmproj.gguf");
+        if !target.exists() {
+            link_or_copy(projector, &target)?;
+        }
+    }
+    Ok(Some(main))
+}
+
+/// A hard link, free of permissions and of extra space on the same volume; a
+/// copy when the destination is on another one.
+fn link_or_copy(from: &Path, to: &Path) -> Result<()> {
+    if std::fs::hard_link(from, to).is_ok() {
+        return Ok(());
+    }
+    std::fs::copy(from, to)
+        .map(|_| ())
+        .map_err(|e| anyhow::anyhow!(trf!("无法写入 {}:{e}", "could not write {}: {e}", to.display())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{folder_name, host, manifest_name, params_billions, wire_message};
+    use crate::inference::{ChatMessage, Role};
+
+    #[test]
+    fn parameter_sizes_read_as_billions() {
+        assert_eq!(params_billions(Some("4.4B")), Some(4.4));
+        assert_eq!(params_billions(Some("9B")), Some(9.0));
+        assert_eq!(params_billions(Some("447M")), Some(0.447));
+        assert_eq!(params_billions(Some("")), None);
+        assert_eq!(params_billions(None), None);
+    }
+
+    #[test]
+    fn the_default_host_is_the_local_server() {
+        // The env var is process-global; only the default is checked here.
+        if std::env::var("OLLAMA_HOST").unwrap_or_default().trim().is_empty() {
+            assert_eq!(host(), "http://127.0.0.1:11434");
+        }
+    }
+
+    #[test]
+    fn a_message_carries_its_pictures_and_no_reasoning_field() {
+        let m = ChatMessage {
+            role: Role::User,
+            content: "what is this".into(),
+            reasoning_content: Some("kept off the wire".into()),
+            images: vec!["/nonexistent/picture.png".into()],
+        };
+        let wire = wire_message(&m);
+        assert_eq!(wire["role"], "user");
+        assert_eq!(wire["content"], "what is this");
+        assert!(wire.get("reasoning_content").is_none());
+        assert!(wire.get("images").is_none()); // unreadable file: dropped, not sent
+    }
+
+    #[test]
+    fn a_tag_becomes_a_folder_name() {
+        assert_eq!(folder_name("maternion/minicpm5:2b"), "maternion-minicpm5-2b");
+        assert_eq!(folder_name("bonsai-2:9b"), "bonsai-2-9b");
+    }
+
+    #[test]
+    fn a_manifest_path_names_the_tag_ollama_prints() {
+        use std::path::Path;
+        let p = Path::new("C:/x/.ollama/models/manifests/registry.ollama.ai/library/bonsai-2/9b");
+        assert_eq!(manifest_name(p).as_deref(), Some("bonsai-2:9b"));
+        let p = Path::new("C:/x/manifests/registry.ollama.ai/maternion/minicpm5/2b");
+        assert_eq!(manifest_name(p).as_deref(), Some("maternion/minicpm5:2b"));
+    }
+}

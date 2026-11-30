@@ -1489,9 +1489,10 @@ export interface ModelEntry {
   sizeMb?: number;
   /** Paired vision encoder (mmproj) path, for the picker's vision badge. */
   mmproj?: string | null;
-  /** Weight format: "gguf" (llama.cpp), "mlx" (Apple-Silicon sidecar folder)
-   *  or "safetensors" (an image model's denoiser). */
-  format?: "gguf" | "mlx" | "safetensors";
+  /** Weight format: "gguf" (llama.cpp), "mlx" (Apple-Silicon sidecar folder),
+   *  "safetensors" (an image model's denoiser) or "ollama" (a model on the
+   *  local Ollama server — its `path` is a name, not a file). */
+  format?: "gguf" | "mlx" | "safetensors" | "ollama";
   /** Vision-capable once loaded (GGUF: paired mmproj; MLX: built-in tower). */
   vision?: boolean;
   /** "image" = a text-to-image model (opens the image studio), "music" = a
@@ -1738,6 +1739,24 @@ export async function ragCancelDownload(): Promise<void> {
 /** List `.gguf` models found in the install/app-data `models/` folders. */
 export async function listModels(): Promise<ModelEntry[]> {
   return await invoke<ModelEntry[]>("list_models");
+}
+
+/** The chat models on the local Ollama server, joining the picker beside the
+ *  on-disk ones. Empty — never an error — when the server is not running. */
+export async function listOllamaModels(): Promise<ModelEntry[]> {
+  return await invoke<ModelEntry[]>("ollama_models");
+}
+
+export interface OllamaImport {
+  imported: ModelEntry[];
+  /** "name: reason" for each model that could not be linked. */
+  failed: string[];
+}
+
+/** Link the chat models Ollama already downloaded into the models folder as
+ *  GGUF the built-in engine loads — hard links, so nothing is copied. */
+export async function importOllamaModels(): Promise<OllamaImport> {
+  return await invoke<OllamaImport>("import_ollama_models");
 }
 
 /** Permanently delete a GGUF file from the models folder (not the active one). */

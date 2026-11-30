@@ -564,6 +564,10 @@ export const T = {
   changeModel: { zh: "更换模型", en: "Change model", pt: "Trocar modelo" },
   modelsHeader: { zh: "models 文件夹", en: "Models folder", pt: "Pasta de modelos" },
   loadFromFolder: { zh: "从文件夹载入…", en: "Load from folder…", pt: "Carregar da pasta…" },
+  importOllama: { zh: "从 Ollama 导入…", en: "Import from Ollama…", pt: "Importar do Ollama…" },
+  importOllamaDone: { zh: "已导入 {n} 个 Ollama 模型", en: "Imported {n} Ollama model(s)", pt: "{n} modelo(s) do Ollama importado(s)" },
+  importOllamaNone: { zh: "Ollama 里没有可导入的聊天模型", en: "No chat models to import from Ollama", pt: "Nenhum modelo de conversa para importar do Ollama" },
+  importOllamaFailed: { zh: "导入失败:{msg}", en: "Import failed: {msg}", pt: "Falha na importação: {msg}" },
   noModelsFound: { zh: "models 文件夹中暂无模型", en: "No models in the models folder", pt: "Nenhum modelo na pasta models" },
   refreshModels: { zh: "刷新列表", en: "Refresh", pt: "Atualizar" },
   // command palette (⌘K)
@@ -863,6 +867,7 @@ export const T = {
   visionBadge: { zh: "视觉", en: "Vision", pt: "Visão" },
   visionBadgeTip: { zh: "支持视觉——加载后可直接理解图片", en: "Vision-capable — understands images once loaded", pt: "Capaz de visão — entende imagens uma vez carregadas" },
   mlxBadgeTip: { zh: "MLX 文件夹模型，由 Apple Silicon 专用引擎运行", en: "MLX folder model — runs on the Apple-Silicon-native engine", pt: "Modelo em pasta MLX — roda no motor nativo Apple-Silicon" },
+  ollamaBadgeTip: { zh: "本地 Ollama 服务上的模型——由 Ollama 加载和管理", en: "Model on your local Ollama server — loaded and kept by Ollama", pt: "Modelo no seu servidor Ollama local — carregado e mantido pelo Ollama" },
   storeSearchPh: { zh: "搜索模型，或粘贴仓库链接…", en: "Search models, or paste a repo link…", pt: "Pesquisar modelos ou colar um link…" },
   storeFormat: { zh: "格式", en: "Format", pt: "Formato" },
   storeSort: { zh: "排序", en: "Sort", pt: "Ordenar" },

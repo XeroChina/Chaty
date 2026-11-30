@@ -31,6 +31,7 @@ const OS_NAME: Record<string, string> = { macos: "macOS", windows: "Windows", li
 
 function engineName(backend: string): string {
   if (backend === "mlx") return "MLX";
+  if (backend === "ollama") return "Ollama";
   if (backend.startsWith("llama")) return "llama.cpp (GGUF)";
   return backend;
 }

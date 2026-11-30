@@ -98,6 +98,8 @@ import {
   musicModelProbe,
   listConversations,
   listModels,
+  listOllamaModels,
+  importOllamaModels,
   loadModel,
   logAppError,
   ejectModel,
@@ -351,6 +353,7 @@ export default function App() {
   const confirm = useConfirm();
   const [model, setModel] = useState<ModelInfo | null>(null);
   const [availableModels, setAvailableModels] = useState<ModelEntry[]>([]);
+  const [importingOllama, setImportingOllama] = useState(false);
   const [showModelMenu, setShowModelMenu] = useState(false);
   const [showKeys, setShowKeys] = useState(false);
   /** Typed into the model menu to find a model among many. */
@@ -1131,8 +1134,11 @@ export default function App() {
     bootLoadStarted = true;
     (async () => {
       try {
-        const models = await listModels().catch(() => [] as ModelEntry[]);
-        setAvailableModels(models);
+        const [models, ollama] = await Promise.all([
+          listModels().catch(() => [] as ModelEntry[]),
+          listOllamaModels().catch(() => [] as ModelEntry[]),
+        ]);
+        setAvailableModels([...models, ...ollama]);
         // If the backend still holds a model (e.g. after a frontend-only reload), reuse it.
         const current = await getModel();
         if (current) {
@@ -2264,9 +2270,33 @@ export default function App() {
 
   async function refreshModels() {
     try {
-      setAvailableModels(await listModels());
+      const [models, ollama] = await Promise.all([listModels(), listOllamaModels()]);
+      setAvailableModels([...models, ...ollama]);
     } catch (e) {
       console.error(e);
+    }
+  }
+
+  /** Link the chat models Ollama already downloaded into the models folder, so
+   *  the built-in llama.cpp engine loads them — hard links, nothing copied. */
+  async function handleImportOllama() {
+    if (importingOllama || engineBusy) return;
+    setImportingOllama(true);
+    try {
+      const r = await importOllamaModels();
+      await refreshModels();
+      if (r.failed.length > 0) {
+        showNotice("error", t("importOllamaFailed", { msg: r.failed.join("; ") }));
+      } else if (r.imported.length === 0) {
+        showNotice("info", t("importOllamaNone"));
+      } else {
+        showNotice("info", t("importOllamaDone", { n: String(r.imported.length) }));
+      }
+    } catch (e) {
+      console.error(e);
+      showNotice("error", typeof e === "string" ? e : ((e as Error)?.message ?? String(e)));
+    } finally {
+      setImportingOllama(false);
     }
   }
 
@@ -5198,6 +5228,11 @@ ${pdf ? ready : ""}
                               MLX
                             </span>
                           ) : null}
+                          {m.format === "ollama" ? (
+                            <span className="mm-fmt" title={t("ollamaBadgeTip")}>
+                              Ollama
+                            </span>
+                          ) : null}
                           {m.mmproj || m.vision ? (
                             <span className="mm-vision" title={t("visionBadgeTip")}>
                               {t("visionBadge")}
@@ -5226,7 +5261,7 @@ ${pdf ? ready : ""}
                         <span className="mm-trail">
                           {active ? (
                             <Icon name="check" size={13} strokeWidth={2.1} className="mm-check" />
-                          ) : (
+                          ) : m.path.startsWith("ollama:") ? null : (
                             <button
                               className="mm-del"
                               onClick={() => void handleDeleteModel(m)}
@@ -5247,6 +5282,10 @@ ${pdf ? ready : ""}
                 <button className="model-menu-file" onClick={handleLoadFolder} disabled={engineBusy}>
                   <Icon name="plus" size={14} />
                   {t("loadFromFolder")}
+                </button>
+                <button className="model-menu-file" onClick={handleImportOllama} disabled={engineBusy || importingOllama}>
+                  <Icon name="folder" size={14} />
+                  {t("importOllama")}
                 </button>
                 <button
                   className="model-menu-file"

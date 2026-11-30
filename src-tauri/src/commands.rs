@@ -135,18 +135,21 @@ pub async fn load_model(
         }
     };
 
+    // An Ollama model is a name on the local server, not a file —
+    // "ollama:<tag>" is the picker's handle for it.
+    let is_ollama = path.starts_with("ollama:");
     // MLX models are folders (config.json + safetensors) driven by the
     // Swift sidecar; diffusion models go to the image sidecar, audio.cpp
     // models to the music sidecar; every other GGUF stays on the in-process
     // llama.cpp engine.
-    let is_mlx = crate::inference::mlx::is_mlx_dir(std::path::Path::new(&path));
-    let is_image = !is_mlx && {
+    let is_mlx = !is_ollama && crate::inference::mlx::is_mlx_dir(std::path::Path::new(&path));
+    let is_image = !is_ollama && !is_mlx && {
         let p = std::path::PathBuf::from(&path);
         tokio::task::spawn_blocking(move || crate::imagegen::probe::is_image_model(&p))
             .await
             .unwrap_or(false)
     };
-    let is_music = !is_mlx && !is_image && {
+    let is_music = !is_ollama && !is_mlx && !is_image && {
         let p = std::path::PathBuf::from(&path);
         tokio::task::spawn_blocking(move || crate::musicgen::probe::is_audiocpp_file(&p))
             .await
@@ -180,7 +183,12 @@ pub async fn load_model(
         (
             guard.as_ref().and_then(|m| m.size_mb).unwrap_or(0),
             guard.as_ref().is_some_and(|m| {
-                m.backend == "mlx" || m.backend == "sd.cpp" || m.backend == "audio.cpp" || m.backend == "llama.cpp"
+                m.backend == "mlx"
+                    || m.backend == "sd.cpp"
+                    || m.backend == "audio.cpp"
+                    || m.backend == "llama.cpp"
+                    // Ollama's server owns its memory — never this process's.
+                    || m.backend == "ollama"
             }),
         )
     };
@@ -262,7 +270,7 @@ pub async fn load_model(
 
     // An automatic context starts from the one this model settled on here
     // last time (see autoctx), not from measuring it again.
-    let auto_ctx = if !is_image && !is_music && !matches!(n_ctx, Some(n) if n > 0) {
+    let auto_ctx = if !is_ollama && !is_image && !is_music && !matches!(n_ctx, Some(n) if n > 0) {
         let (p, engine, gpu) = (path.clone(), if is_mlx { "mlx" } else { "llama" }, if is_mlx { None } else { gpu_layers });
         tokio::task::spawn_blocking(move || crate::inference::autoctx::Key::new(&p, engine, gpu, speculative))
             .await
@@ -311,6 +319,14 @@ pub async fn load_model(
             .map(|(engine, info)| (Arc::new(engine) as Arc<dyn InferenceBackend>, info))
         })
         .await
+    } else if is_ollama {
+        // A load through Ollama is a handshake — no weights move, so there is
+        // no progress to report between "eject" and "ready".
+        let name = path.strip_prefix("ollama:").unwrap_or(&path).to_string();
+        let host = crate::inference::ollama::host();
+        Ok(crate::inference::ollama::OllamaBackend::load(&host, &name)
+            .await
+            .map(|(engine, info)| (Arc::new(engine) as Arc<dyn InferenceBackend>, info)))
     } else {
         let chan = on_progress.clone();
         let gate = gate.clone();
@@ -1592,6 +1608,82 @@ pub fn list_models(app: tauri::AppHandle) -> Result<Vec<ModelEntry>, String> {
     }
     out.sort_by_key(|a| a.name.to_lowercase());
     Ok(out)
+}
+
+/// The chat models on the local Ollama server, for the model picker beside the
+/// on-disk ones. An empty list — never an error — when the server is not
+/// running: it joins the list when it is, like a models folder that comes and
+/// goes. Their paths are names, not files: `ollama:<tag>`.
+#[tauri::command]
+pub async fn ollama_models() -> Result<Vec<ModelEntry>, String> {
+    let host = crate::inference::ollama::host();
+    let listed = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        crate::inference::ollama::list(&host),
+    )
+    .await
+    .ok()
+    .and_then(|r| r.ok())
+    .unwrap_or_default();
+    Ok(listed
+        .into_iter()
+        .map(|m| ModelEntry {
+            name: m.name.clone(),
+            path: format!("ollama:{}", m.name),
+            size_mb: m.size_mb,
+            mmproj: None,
+            format: "ollama",
+            vision: m.vision,
+            kind: "chat",
+            family: None,
+            missing: Vec::new(),
+        })
+        .collect())
+}
+
+/// What an Ollama import brought in: the models linked, and any that failed
+/// (named, with the reason) so the UI can say which.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OllamaImport {
+    pub imported: Vec<ModelEntry>,
+    pub failed: Vec<String>,
+}
+
+/// Link the chat models Ollama has already downloaded into Chaty's models
+/// folder as real GGUF files — hard links, so nothing is copied — and the
+/// built-in llama.cpp engine loads them with its own tuning: KV reuse,
+/// speculative decoding, the context it settles on.
+#[tauri::command]
+pub async fn import_ollama_models(app: tauri::AppHandle) -> Result<OllamaImport, String> {
+    let dest = models_write_dir(&app)?;
+    // Hard links are instant; a cross-volume fallback copies gigabytes, so the
+    // work stays off the UI thread.
+    tokio::task::spawn_blocking(move || {
+        let mut imported = Vec::new();
+        let mut failed = Vec::new();
+        for m in crate::inference::ollama::scan_store() {
+            match crate::inference::ollama::import_one(&m, &dest) {
+                Ok(Some(main)) => imported.push(ModelEntry {
+                    name: m.name.clone(),
+                    path: main.to_string_lossy().to_string(),
+                    size_mb: Some(m.size_bytes / (1024 * 1024)),
+                    mmproj: None,
+                    format: "gguf",
+                    vision: m.vision,
+                    kind: "chat",
+                    family: None,
+                    missing: Vec::new(),
+                }),
+                // Already linked by an earlier import.
+                Ok(None) => {}
+                Err(e) => failed.push(format!("{}: {e}", m.name)),
+            }
+        }
+        Ok(OllamaImport { imported, failed })
+    })
+    .await
+    .map_err(|e| trf!("导入任务异常:{e}", "import task failed: {e}"))?
 }
 
 /// Permanently delete a GGUF file from the models folder. Guarded three ways:
