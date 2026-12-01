@@ -26,7 +26,7 @@ jobs:
     # ever meet Windows here — before a release, not after.
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
@@ -95,46 +95,14 @@ jobs:
           echo "$OUT"
           echo "$OUT" | head -1 | grep -q '"event":"ready"'
 
-  linux-check:
-    name: Linux compile check (CPU)
-    # 22.04 matches the release job: build against the OLDEST supported glibc
-    # so the AppImage also runs on newer distros. Compile-check only here —
-    # the full AppImage bundle is built at release time.
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: Swatinem/rust-cache@v2
-        with: { workspaces: src-tauri, cache-targets: false }
-      - name: System deps (Tauri v2 webkit + audio)
-        run: |
-          # apt-get, tried again when the mirror cannot be reached.
-          apt() { for i in 1 2 3 4; do sudo apt-get -o Acquire::Retries=3 "$@" && return 0; echo "apt-get $1 failed (try $i of 4)" >&2; sleep $((i * 20)); sudo apt-get update || true; done; return 1; }
-          apt update
-          apt install -y libwebkit2gtk-4.1-dev libappindicator3-dev \
-            librsvg2-dev patchelf libasound2-dev libssl-dev
-      # Same guard the Windows job gives cfg(windows) code: catch cfg(unix) /
-      # cfg(target_os="linux") paths the macOS jobs compile differently (and
-      # anything gated NOT-macos, which only Linux and Windows ever see).
-      # RUN the tests, don't just compile them — development happens on a Mac
-      # with no Linux hardware, so this is the only place cfg(unix)/linux
-      # behavior actually executes before a release tag.
-      - name: cargo test (no GPU)
-        working-directory: src-tauri
-        run: cargo test --no-default-features --lib --bins
-      - name: chaty-llama answers on its own
-        working-directory: src-tauri
-        run: |
-          cargo build --no-default-features --bin chaty-llama
-          D=$(mktemp -d); cp target/debug/chaty-llama "$D/"
-          ../scripts/llama-standalone.sh "$D/chaty-llama"
-          OUT=$(printf '{"cmd":"quit"}\n' | "$D/chaty-llama")
-          echo "$OUT"
-          echo "$OUT" | head -1 | grep -q '"event":"ready"'
-
   windows-check:
     name: Windows compile check (CPU)
     runs-on: windows-latest
+    # MSVC builds llama.cpp from source (the git dependency's C++ is not what
+    # rust-cache keeps), which runs an order of magnitude slower than GCC on
+    # the old Linux job — 12 min there, past the 6 h GitHub default here. Room
+    # to finish rather than be cancelled mid-build.
+    timeout-minutes: 1200
     env:
       # Short target dir — llama.cpp nests deep and can blow past MAX_PATH even
       # without the Vulkan backend (same rationale as release.yml).

@@ -34,7 +34,9 @@ UPSTREAM = {
     "audio": ("0xShug0/audio.cpp", "main"),
     "mlx": ("ml-explore/mlx-swift-lm", "main"),
 }
-DESKTOP = [("macos-arm64", "macos-15"), ("windows-x64", "windows-latest"), ("linux-x64", "ubuntu-22.04")]
+# Windows is the only build the release ships, so its runtime packs are the
+# only ones anyone downloads. macOS stays: mlx-swift builds nowhere else.
+DESKTOP = [("macos-arm64", "macos-15"), ("windows-x64", "windows-latest")]
 PLATFORMS = {
     "llama": DESKTOP,
     "sd": DESKTOP,
