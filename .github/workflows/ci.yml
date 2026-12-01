@@ -129,6 +129,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: Swatinem/rust-cache@v2
         with: { workspaces: src-tauri, cache-targets: false }
+      # sherpa-rs downloads its prebuilt Windows binaries — and the import
+      # libs the linker asks for (cargs.lib among them) — into the OS cache
+      # dir, NOT into the cargo target dir. A target-dir cache alone leaves
+      # the link step without them (LNK1181: cannot open input file
+      # 'cargs.lib'), so cache that dir as well, and create it up front so the
+      # cache action never sees a path that does not exist.
+      - name: Prepare the sherpa binary cache
+        id: sherpa
+        shell: pwsh
+        run: |
+          $p = Join-Path $env:LOCALAPPDATA 'sherpa-rs'
+          New-Item -ItemType Directory -Force $p | Out-Null
+          "path=$p" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
       # rust-cache keeps the Rust side only (cache-targets: false), so the slow
       # part — llama.cpp's C++ build by MSVC, from source on every run — was
       # never reused. Cache the target dir itself; a run whose dependency set
@@ -138,8 +151,10 @@ jobs:
       - name: Cache the C++ build (C:\ct)
         uses: actions/cache@v4
         with:
-          path: C:\ct
-          key: ct-${{ hashFiles('src-tauri/Cargo.toml', 'src-tauri/Cargo.lock') }}
+          path: |
+            C:\ct
+            ${{ steps.sherpa.outputs.path }}
+          key: ct-v2-${{ hashFiles('src-tauri/Cargo.toml', 'src-tauri/Cargo.lock') }}
           restore-keys: ct-
       - name: Install Ninja
         run: choco install ninja -y
@@ -170,12 +185,22 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with: { workspaces: src-tauri, cache-targets: false }
       # The C++ job above saved this; the restore is what keeps this job to
-      # minutes instead of hours.
+      # minutes instead of hours. The sherpa dir comes with it: those import
+      # libs live outside the target dir, and without them the link fails.
+      - name: Prepare the sherpa binary cache
+        id: sherpa
+        shell: pwsh
+        run: |
+          $p = Join-Path $env:LOCALAPPDATA 'sherpa-rs'
+          New-Item -ItemType Directory -Force $p | Out-Null
+          "path=$p" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
       - name: Restore the C++ build (C:\ct)
         uses: actions/cache@v4
         with:
-          path: C:\ct
-          key: ct-${{ hashFiles('src-tauri/Cargo.toml', 'src-tauri/Cargo.lock') }}
+          path: |
+            C:\ct
+            ${{ steps.sherpa.outputs.path }}
+          key: ct-v2-${{ hashFiles('src-tauri/Cargo.toml', 'src-tauri/Cargo.lock') }}
           restore-keys: ct-
       - name: Install Ninja
         run: choco install ninja -y
