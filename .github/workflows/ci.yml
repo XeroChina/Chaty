@@ -95,20 +95,28 @@ jobs:
           echo "$OUT"
           echo "$OUT" | head -1 | grep -q '"event":"ready"'
 
-  windows-check:
-    name: Windows compile check (CPU)
+  windows-cpp:
+    name: Windows C++ build (llama.cpp)
     runs-on: windows-latest
-    # MSVC builds llama.cpp from source (the git dependency's C++ is not what
-    # rust-cache keeps), which runs an order of magnitude slower than GCC on
-    # the old Linux job — 12 min there, past the 6 h GitHub default here. Room
-    # to finish rather than be cancelled mid-build.
-    timeout-minutes: 1200
+    # The 6 h cap on a hosted runner is HARD: `timeout-minutes` above 360 is
+    # clamped, so a cold MSVC build of llama.cpp cannot be given more time than
+    # that, no matter what the workflow asks for. Hence its own job: the C++
+    # gets the whole window to itself instead of sharing it with the Rust
+    # build and the test run. The test job below reuses this job's output
+    # from the cache.
+    timeout-minutes: 360
     env:
       # Short target dir — llama.cpp nests deep and can blow past MAX_PATH even
       # without the Vulkan backend (same rationale as release.yml).
       CARGO_TARGET_DIR: C:\ct
       CMAKE_GENERATOR: Ninja
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      # The crate's build.rs picks the C++ profile from the cargo profile: a
+      # debug cargo build compiles llama.cpp as RelWithDebInfo, and on MSVC the
+      # debug symbols (PDB) cost more time than the optimisation does. This
+      # job builds C++ for a *test* run, not for shipping, so ask for the
+      # plain Release profile and skip the symbols.
+      LLAMA_LIB_PROFILE: Release
     steps:
       - uses: actions/checkout@v5
       # A git dependency is CLONED into `.cargo/git/checkouts/...`, where
@@ -125,7 +133,45 @@ jobs:
       # part — llama.cpp's C++ build by MSVC, from source on every run — was
       # never reused. Cache the target dir itself; a run whose dependency set
       # is unchanged (same Cargo.toml/lock) restores it and skips that build.
+      # NOTE: a cancelled job saves no cache, so this cache only fills in
+      # once this job finishes — which is why the C++ build stands alone.
       - name: Cache the C++ build (C:\ct)
+        uses: actions/cache@v4
+        with:
+          path: C:\ct
+          key: ct-${{ hashFiles('src-tauri/Cargo.toml', 'src-tauri/Cargo.lock') }}
+          restore-keys: ct-
+      - name: Install Ninja
+        run: choco install ninja -y
+      - uses: ilammy/msvc-dev-cmd@v1 # load MSVC env so CMake can find cl.exe
+      # Only the library: enough to run every build script (llama.cpp's C++
+      # among them) and compile the Rust side, without the test harness and
+      # the binaries the next job needs.
+      - name: Build the library (no GPU)
+        working-directory: src-tauri
+        run: cargo build --no-default-features --lib
+
+  windows-check:
+    name: Windows compile check (CPU)
+    needs: windows-cpp
+    runs-on: windows-latest
+    timeout-minutes: 360
+    env:
+      # Same target dir as the C++ job, so the cache holds both halves.
+      CARGO_TARGET_DIR: C:\ct
+      CMAKE_GENERATOR: Ninja
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      LLAMA_LIB_PROFILE: Release
+    steps:
+      - uses: actions/checkout@v5
+      - name: Allow long paths for the llama.cpp checkout
+        run: git config --global core.longpaths true
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: src-tauri, cache-targets: false }
+      # The C++ job above saved this; the restore is what keeps this job to
+      # minutes instead of hours.
+      - name: Restore the C++ build (C:\ct)
         uses: actions/cache@v4
         with:
           path: C:\ct
