@@ -170,7 +170,11 @@ jobs:
     name: Windows compile check (CPU)
     needs: windows-cpp
     runs-on: windows-latest
-    timeout-minutes: 360
+    # Not the 6 h the runner allows: with the C++ build cached, this job only
+    # links the test binary and runs the suite. A test that hangs would
+    # otherwise sit here until the runner's cap, six hours of a green-looking
+    # run that never learned anything.
+    timeout-minutes: 90
     env:
       # Same target dir as the C++ job, so the cache holds both halves.
       CARGO_TARGET_DIR: C:\ct
@@ -194,13 +198,18 @@ jobs:
           $p = Join-Path $env:LOCALAPPDATA 'sherpa-rs'
           New-Item -ItemType Directory -Force $p | Out-Null
           "path=$p" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-      - name: Restore the C++ build (C:\ct)
+      - name: Restore the build (C:\ct)
         uses: actions/cache@v4
         with:
           path: |
             C:\ct
             ${{ steps.sherpa.outputs.path }}
-          key: ct-v2-${{ hashFiles('src-tauri/Cargo.toml', 'src-tauri/Cargo.lock') }}
+          # Its own key, not the C++ job's: actions/cache never overwrites a
+          # key that exists, so saving under the C++ job's key would silently
+          # drop everything this job produces — the linked test binaries
+          # above all. With its own key the next run restores them and links
+          # nothing.
+          key: ct-test-${{ hashFiles('src-tauri/Cargo.toml', 'src-tauri/Cargo.lock') }}
           restore-keys: ct-
       - name: Install Ninja
         run: choco install ninja -y
@@ -210,9 +219,15 @@ jobs:
       # this job is where cfg(windows) code (tasklist-based pid checks, APPDATA
       # paths, taskkill trees, the GPU crash guard) actually executes before a
       # release tag — a compile check alone let behavioral bugs through.
+      # Only the lib: it holds every test. The bins hold none (no #[cfg(test)]
+      # in them), and linking each of them drags the whole tauri dependency
+      # chain through link.exe — minutes apiece, for a check `cargo check`
+      # does in seconds.
       - name: cargo test (no GPU)
         working-directory: src-tauri
-        run: cargo test --no-default-features --lib --bins
+        run: |
+          cargo test --no-default-features --lib
+          cargo check --no-default-features --bins
       # pwsh, not Git Bash: its coreutils `link` shadows MSVC's link.exe.
       - name: chaty-llama answers on its own
         working-directory: src-tauri
