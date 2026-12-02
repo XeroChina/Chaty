@@ -226,6 +226,14 @@ jobs:
       - name: cargo test (no GPU)
         working-directory: src-tauri
         run: |
+          # The sherpa DLLs (onnxruntime, sherpa-onnx-c-api, cargs) sit in
+          # target/<profile>/, where sherpa's build script puts them, but the
+          # test binary runs from target/<profile>/deps/ — and the Windows
+          # loader searches the executable's own folder, then PATH. Without
+          # this the process opens a modal "missing DLL" dialog that nobody
+          # is there to answer: it hangs before libtest prints a single line.
+          $env:PATH = "C:\ct\debug;$env:PATH"
+          Get-ChildItem C:\ct\debug\*.dll | Select-Object -ExpandProperty Name
           cargo test --no-default-features --lib
           cargo check --no-default-features --bins
       # pwsh, not Git Bash: its coreutils `link` shadows MSVC's link.exe.
@@ -238,6 +246,9 @@ jobs:
           $d = Join-Path $env:RUNNER_TEMP "llama-alone"
           New-Item -ItemType Directory -Force $d | Out-Null
           Copy-Item C:\ct\debug\chaty-llama.exe $d
+          # It runs from a folder of its own, so the sherpa DLLs need to be
+          # findable there too — see the PATH note in the test step.
+          $env:PATH = "C:\ct\debug;$env:PATH"
           $out = '{"cmd":"quit"}' | & "$d\chaty-llama.exe" | Select-Object -First 1
           Write-Host "ready: $out"
           if ("$out" -notmatch '"event":"ready"') { throw "chaty-llama did not answer from its own folder" }
