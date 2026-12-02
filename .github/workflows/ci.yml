@@ -214,19 +214,21 @@ jobs:
       - name: Stage the sherpa DLLs
         shell: pwsh
         run: |
-          # The sherpa package keeps the DLLs next to the import libs (lib/),
-          # and sherpa's build script hard-links them into the profile dir
-          # (so copying on top says "Cannot overwrite with itself"). The test
-          # binary lives one level deeper in deps/, where the Windows loader
-          # looks first — copy the DLLs there so the loader finds them before
-          # considering PATH at all. The chaty-llama smoke test runs from a
-          # folder of its own; its step has its own copy.
+          # sherpa's build script hard-links its DLLs into the profile dir
+          # (C:\ct\debug\...) when it runs, which is why copying on top says
+          # "Cannot overwrite with itself". The cache restores that state,
+          # so the DLLs are already where they need to be the moment the
+          # cache lands. Still stage them defensively: the first run through
+          # after a cache miss or after sherpa bumps, the build script may
+          # place them somewhere other than deps/. Silently skip anything it
+          # already put there.
           $pkg = Get-ChildItem "$env:LOCALAPPDATA\sherpa-rs" -Recurse -Directory `
             -Filter 'sherpa-onnx-*-win-x64-shared' -ErrorAction SilentlyContinue |
             Select-Object -First 1
           if (-not $pkg) { throw "the sherpa package is not in the cache" }
           New-Item -ItemType Directory -Force C:\ct\debug\deps | Out-Null
-          Copy-Item "$($pkg.FullName)\lib\*.dll" C:\ct\debug\deps -Force
+          Copy-Item "$($pkg.FullName)\lib\*.dll" C:\ct\debug\deps -Force `
+            -ErrorAction SilentlyContinue
           Get-ChildItem C:\ct\debug\deps\*.dll | Select-Object -ExpandProperty Name
       - name: Install Ninja
         run: choco install ninja -y
@@ -282,7 +284,8 @@ jobs:
           $pkg = Get-ChildItem "$env:LOCALAPPDATA\sherpa-rs" -Recurse -Directory `
             -Filter 'sherpa-onnx-*-win-x64-shared' -ErrorAction SilentlyContinue |
             Select-Object -First 1
-          if ($pkg) { Copy-Item "$($pkg.FullName)\lib\*.dll" $d -Force }
+          if ($pkg) { Copy-Item "$($pkg.FullName)\lib\*.dll" $d -Force `
+            -ErrorAction SilentlyContinue }
           $out = '{"cmd":"quit"}' | & "$d\chaty-llama.exe" | Select-Object -First 1
           Write-Host "ready: $out"
           if ("$out" -notmatch '"event":"ready"') { throw "chaty-llama did not answer from its own folder" }
