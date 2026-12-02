@@ -211,6 +211,23 @@ jobs:
           # nothing.
           key: ct-test-${{ hashFiles('src-tauri/Cargo.toml', 'src-tauri/Cargo.lock') }}
           restore-keys: ct-
+      - name: Stage the sherpa DLLs
+        shell: pwsh
+        run: |
+          # The sherpa package keeps the DLLs next to the import libs (lib/),
+          # and sherpa's build script copies them into the profile dir only
+          # while it runs — a cached build script does not run, so the test
+          # binary would start without them. The Windows loader then opens a
+          # modal missing-DLL dialog that nobody is there to answer: the
+          # process hangs before libtest prints a single line. Put them where
+          # the loader looks, and on PATH for the binaries that run elsewhere.
+          $pkg = Get-ChildItem "$env:LOCALAPPDATA\sherpa-rs" -Recurse -Directory `
+            -Filter 'sherpa-onnx-*-win-x64-shared' -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+          if (-not $pkg) { throw "the sherpa package is not in the cache" }
+          Copy-Item "$($pkg.FullName)\lib\*.dll" "C:\ct\debug" -Force
+          Get-ChildItem C:\ct\debug\*.dll | Select-Object -ExpandProperty Name
+          "C:\ct\debug" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Install Ninja
         run: choco install ninja -y
       - uses: ilammy/msvc-dev-cmd@v1 # load MSVC env so CMake can find cl.exe
@@ -226,14 +243,6 @@ jobs:
       - name: cargo test (no GPU)
         working-directory: src-tauri
         run: |
-          # The sherpa DLLs (onnxruntime, sherpa-onnx-c-api, cargs) sit in
-          # target/<profile>/, where sherpa's build script puts them, but the
-          # test binary runs from target/<profile>/deps/ — and the Windows
-          # loader searches the executable's own folder, then PATH. Without
-          # this the process opens a modal "missing DLL" dialog that nobody
-          # is there to answer: it hangs before libtest prints a single line.
-          $env:PATH = "C:\ct\debug;$env:PATH"
-          Get-ChildItem C:\ct\debug\*.dll | Select-Object -ExpandProperty Name
           cargo test --no-default-features --lib --no-run
           if ($LASTEXITCODE -ne 0) { throw "build failed" }
           # Run the binary under a deadline rather than through cargo: a test
@@ -268,9 +277,6 @@ jobs:
           $d = Join-Path $env:RUNNER_TEMP "llama-alone"
           New-Item -ItemType Directory -Force $d | Out-Null
           Copy-Item C:\ct\debug\chaty-llama.exe $d
-          # It runs from a folder of its own, so the sherpa DLLs need to be
-          # findable there too — see the PATH note in the test step.
-          $env:PATH = "C:\ct\debug;$env:PATH"
           $out = '{"cmd":"quit"}' | & "$d\chaty-llama.exe" | Select-Object -First 1
           Write-Host "ready: $out"
           if ("$out" -notmatch '"event":"ready"') { throw "chaty-llama did not answer from its own folder" }
