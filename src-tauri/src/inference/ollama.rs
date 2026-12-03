@@ -409,8 +409,10 @@ fn collect_manifests(dir: &Path, root: &Path, out: &mut Vec<StoredModel>, seen: 
 }
 
 /// One manifest: the weights blob, the projector blob if any. A model with no
-/// chat-template layer is not a chat model — Ollama's embedding models carry
-/// weights only, so they are skipped.
+/// chat-template layer is not automatically an embedding model — newer
+/// Ollama builds embed the chat template in the GGUF's own metadata instead
+/// of shipping a separate `image.template` layer. A model is a chat model
+/// when either source provides a template; embedding models have neither.
 fn parse_manifest(path: &Path, root: &Path) -> Option<StoredModel> {
     let v: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
     let mut model_blob = None;
@@ -434,7 +436,7 @@ fn parse_manifest(path: &Path, root: &Path) -> Option<StoredModel> {
         }
     }
     let model_blob = model_blob?;
-    if !has_template {
+    if !has_template && !gguf_has_chat_template(&model_blob) {
         return None;
     }
     Some(StoredModel {
@@ -444,6 +446,95 @@ fn parse_manifest(path: &Path, root: &Path) -> Option<StoredModel> {
         projector_blob,
         size_bytes: size,
     })
+}
+
+/// Does this GGUF carry a chat template in its metadata? The header is
+/// `GGUF` + version + tensor count + KV count, then each KV pair is a
+/// length-prefixed key, a value type and the value; scan the keys for
+/// `template` or `chat_template`. Values are skipped by type, so the scan
+/// needs only the metadata section at the file's start, not the weights.
+fn gguf_has_chat_template(path: &Path) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let mut r = std::io::BufReader::new(f);
+    gguf_metadata_has_chat_template(&mut r)
+}
+
+fn gguf_metadata_has_chat_template<R: std::io::Read>(r: &mut R) -> bool {
+    use std::io::Read;
+    let mut magic = [0u8; 4];
+    if r.read_exact(&mut magic).is_err() || &magic != b"GGUF" {
+        return false;
+    }
+    let mut buf = [0u8; 8];
+    // version, tensor count
+    if r.read_exact(&mut buf).is_err() || r.read_exact(&mut buf).is_err() {
+        return false;
+    }
+    if r.read_exact(&mut buf).is_err() {
+        return false; // KV count
+    }
+    let kv_count = u64::from_le_bytes(buf) as usize;
+    for _ in 0..kv_count {
+        if r.read_exact(&mut buf).is_err() {
+            return false;
+        }
+        let klen = u64::from_le_bytes(buf) as usize;
+        // The lengths come from the file, so a corrupt blob cannot ask for
+        // a giant allocation here.
+        if klen == 0 || klen > 1024 {
+            return false;
+        }
+        let mut key = vec![0u8; klen];
+        if r.read_exact(&mut key).is_err() {
+            return false;
+        }
+        if key == b"template" || key == b"chat_template" {
+            return true;
+        }
+        if r.read_exact(&mut buf).is_err() {
+            return false;
+        }
+        let vt = u32::from_le_bytes(buf[..4].try_into().unwrap());
+        if skip_gguf_value(r, vt).is_err() {
+            return false;
+        }
+    }
+    false
+}
+
+/// Skip one GGUF metadata value of the given type (8 = string, 9 = array,
+/// the rest fixed-width scalars). Arrays nest, so the skip is recursive.
+fn skip_gguf_value<R: std::io::Read>(r: &mut R, vt: u32) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Read};
+    match vt {
+        0 | 1 | 7 => { let mut b = [0u8; 1]; r.read_exact(&mut b) }        // UINT8, INT8, BOOL
+        2 | 3 => { let mut b = [0u8; 2]; r.read_exact(&mut b) }            // UINT16, INT16
+        4 | 5 | 6 => { let mut b = [0u8; 4]; r.read_exact(&mut b) }        // UINT32, INT32, FLOAT32
+        10 | 11 | 12 => { let mut b = [0u8; 8]; r.read_exact(&mut b) }     // UINT64, INT64, FLOAT64
+        8 => {                                                            // STRING
+            let mut buf = [0u8; 8];
+            r.read_exact(&mut buf)?;
+            let n = u64::from_le_bytes(buf) as usize;
+            if n > 64 * 1024 * 1024 {
+                return Err(Error::new(ErrorKind::InvalidData, "string too long"));
+            }
+            let mut b = vec![0u8; n];
+            r.read_exact(&mut b)
+        }
+        9 => {                                                            // ARRAY
+            let mut et = [0u8; 4];
+            r.read_exact(&mut et)?;
+            let et = u32::from_le_bytes(et);
+            let mut buf = [0u8; 8];
+            r.read_exact(&mut buf)?;
+            let count = u64::from_le_bytes(buf) as usize;
+            for _ in 0..count {
+                skip_gguf_value(r, et)?;
+            }
+            Ok(())
+        }
+        _ => Err(Error::new(ErrorKind::InvalidData, "unknown GGUF value type")),
+    }
 }
 
 /// `…/manifests/<registry>/<namespace>/<name>/<tag>` → `<namespace>/<name>:<tag>`,
@@ -511,6 +602,7 @@ fn link_or_copy(from: &Path, to: &Path) -> Result<()> {
 mod tests {
     use super::{folder_name, host, manifest_name, params_billions, wire_message};
     use crate::inference::{ChatMessage, Role};
+    use std::io::Cursor;
 
     #[test]
     fn parameter_sizes_read_as_billions() {
@@ -557,5 +649,46 @@ mod tests {
         assert_eq!(manifest_name(p).as_deref(), Some("bonsai-2:9b"));
         let p = Path::new("C:/x/manifests/registry.ollama.ai/maternion/minicpm5/2b");
         assert_eq!(manifest_name(p).as_deref(), Some("maternion/minicpm5:2b"));
+    }
+
+    #[test]
+    fn a_gguf_with_an_embedded_template_is_a_chat_model() {
+        // GGUF header: magic, version, tensor count, KV count — then one KV
+        // pair whose key is `template` and whose value is a string. The scan
+        // must find it and report the model as a chat model.
+        let mut v = Vec::new();
+        v.extend_from_slice(b"GGUF");
+        v.extend_from_slice(&3u32.to_le_bytes());
+        v.extend_from_slice(&0u64.to_le_bytes()); // tensor count
+        v.extend_from_slice(&1u64.to_le_bytes()); // one KV pair
+        v.extend_from_slice(&8u64.to_le_bytes()); // key length: "template"
+        v.extend_from_slice(b"template");
+        v.extend_from_slice(&8u32.to_le_bytes()); // value type: string
+        v.extend_from_slice(&13u64.to_le_bytes()); // string length
+        v.extend_from_slice(b"<|im_start|>role");
+        assert!(super::gguf_metadata_has_chat_template(&mut Cursor::new(v)));
+    }
+
+    #[test]
+    fn a_gguf_without_any_template_key_is_not_a_chat_model() {
+        // Same header shape, but the only key is general.architecture — an
+        // embedding model's GGUF carries no template at all.
+        let mut v = Vec::new();
+        v.extend_from_slice(b"GGUF");
+        v.extend_from_slice(&3u32.to_le_bytes());
+        v.extend_from_slice(&0u64.to_le_bytes());
+        v.extend_from_slice(&1u64.to_le_bytes());
+        v.extend_from_slice(&23u64.to_le_bytes()); // "general.architecture"
+        v.extend_from_slice(b"general.architecture");
+        v.extend_from_slice(&8u32.to_le_bytes()); // string
+        v.extend_from_slice(&4u64.to_le_bytes());
+        v.extend_from_slice(b"qwen");
+        assert!(!super::gguf_metadata_has_chat_template(&mut Cursor::new(v)));
+    }
+
+    #[test]
+    fn a_gguf_that_is_not_gguf_at_all_is_not_a_chat_model() {
+        let v: Vec<u8> = b"this is not a gguf file at all".to_vec();
+        assert!(!super::gguf_metadata_has_chat_template(&mut Cursor::new(v)));
     }
 }
