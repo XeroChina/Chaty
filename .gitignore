@@ -15,6 +15,10 @@ dist-ssr
 # Release artifacts (uploaded to GitHub Releases, not committed)
 /*.exe
 /*-setup.exe
+release/
+
+# Local agent skills
+.trae/
 
 # Local tooling / locally built MLX sidecar (CI builds its own)
 .claude/
