@@ -465,13 +465,14 @@ fn gguf_metadata_has_chat_template<R: std::io::Read>(r: &mut R) -> bool {
     if r.read_exact(&mut magic).is_err() || &magic != b"GGUF" {
         return false;
     }
+    let mut ver = [0u8; 4];
+    if r.read_exact(&mut ver).is_err() {
+        return false; // version is u32
+    }
     let mut buf = [0u8; 8];
-    // version, tensor count
+    // tensor count, KV count
     if r.read_exact(&mut buf).is_err() || r.read_exact(&mut buf).is_err() {
         return false;
-    }
-    if r.read_exact(&mut buf).is_err() {
-        return false; // KV count
     }
     let kv_count = u64::from_le_bytes(buf) as usize;
     for _ in 0..kv_count {
