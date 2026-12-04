@@ -502,10 +502,11 @@ fn gguf_metadata_has_chat_template<R: std::io::Read>(r: &mut R) -> bool {
         if key == b"template" || key == b"chat_template" || key == b"tokenizer.chat_template" {
             return true;
         }
-        if r.read_exact(&mut buf).is_err() {
+        let mut vt_buf = [0u8; 4];
+        if r.read_exact(&mut vt_buf).is_err() {
             return false;
         }
-        let vt = u32::from_le_bytes(buf[..4].try_into().unwrap());
+        let vt = u32::from_le_bytes(vt_buf);
         if skip_gguf_value(r, vt).is_err() {
             return false;
         }
@@ -751,6 +752,45 @@ mod tests {
         v.extend_from_slice(&8u32.to_le_bytes());
         v.extend_from_slice(&13u64.to_le_bytes());
         v.extend_from_slice(b"<|im_start|>role");
+        assert!(super::gguf_metadata_has_chat_template(&mut Cursor::new(v)));
+    }
+
+    #[test]
+    fn a_gguf_with_kv_pairs_before_the_template_is_still_a_chat_model() {
+        // Real GGUFs have dozens of KV pairs before `tokenizer.chat_template`
+        // appears. The scan must skip each value correctly — reading the value
+        // type as 4 bytes (u32), not 8 — or every subsequent key is misaligned
+        // and the template is never found.
+        let mut v = Vec::new();
+        v.extend_from_slice(b"GGUF");
+        v.extend_from_slice(&3u32.to_le_bytes());
+        v.extend_from_slice(&0u64.to_le_bytes());
+        v.extend_from_slice(&3u64.to_le_bytes()); // three KV pairs
+
+        // KV 0: general.architecture = "qwen" (string)
+        let k0 = b"general.architecture";
+        v.extend_from_slice(&(k0.len() as u64).to_le_bytes());
+        v.extend_from_slice(k0);
+        v.extend_from_slice(&8u32.to_le_bytes()); // value type: string
+        v.extend_from_slice(&4u64.to_le_bytes());
+        v.extend_from_slice(b"qwen");
+
+        // KV 1: general.type = "model" (string)
+        let k1 = b"general.type";
+        v.extend_from_slice(&(k1.len() as u64).to_le_bytes());
+        v.extend_from_slice(k1);
+        v.extend_from_slice(&8u32.to_le_bytes());
+        v.extend_from_slice(&5u64.to_le_bytes());
+        v.extend_from_slice(b"model");
+
+        // KV 2: tokenizer.chat_template = "<|im_start|>role"
+        let k2 = b"tokenizer.chat_template";
+        v.extend_from_slice(&(k2.len() as u64).to_le_bytes());
+        v.extend_from_slice(k2);
+        v.extend_from_slice(&8u32.to_le_bytes());
+        v.extend_from_slice(&13u64.to_le_bytes());
+        v.extend_from_slice(b"<|im_start|>role");
+
         assert!(super::gguf_metadata_has_chat_template(&mut Cursor::new(v)));
     }
 
