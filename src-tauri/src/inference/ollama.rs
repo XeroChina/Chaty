@@ -345,7 +345,7 @@ impl InferenceBackend for OllamaBackend {
 // ---- the store on disk: reusing what Ollama already downloaded ------------
 
 /// A chat model in Ollama's store, read from its manifest.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct StoredModel {
     /// As Ollama prints it: "maternion/minicpm5:2b".
     pub name: String,

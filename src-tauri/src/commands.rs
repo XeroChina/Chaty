@@ -1696,8 +1696,8 @@ pub async fn import_ollama_models(app: tauri::AppHandle) -> Result<OllamaImport,
 
         let title = trf!("无法创建硬链接", "Cannot hard link");
         let msg = trf!(
-            "以下 {count} 个模型无法创建硬链接（源文件与目标文件夹不在同一磁盘卷）：{names}\n\n硬链接不占用额外磁盘空间，复制则需要约 {total_mb} MB 额外空间。\n\n选择「复制导入」：将模型文件复制到 Chaty 模型目录，可使用内置 llama.cpp 引擎的全部功能（KV 缓存复用、推测解码等），但会占用额外磁盘空间。\n选择「使用 Ollama API」：不复制模型文件，直接通过 Ollama 服务调用模型，不占用额外空间，但功能受 Ollama 服务限制。",
-            "The following {count} model(s) cannot be hard-linked (source and destination are on different disk volumes): {names}\n\nHard links use no extra disk space; copying needs about {total_mb} MB.\n\nChoose \"Copy import\": copy the model files into Chaty's model directory, enabling the full built-in llama.cpp engine (KV cache reuse, speculative decoding, etc.), but using extra disk space.\nChoose \"Use Ollama API\": do not copy the model files, call them through the Ollama service instead, using no extra space, but with the limitations of the Ollama service.",
+            "以下 {count} 个模型无法创建硬链接（源文件与目标文件夹不在同一磁盘卷）：{1}\n\n硬链接不占用额外磁盘空间，复制则需要约 {total_mb} MB 额外空间。\n\n选择「复制导入」：将模型文件复制到 Chaty 模型目录，可使用内置 llama.cpp 引擎的全部功能（KV 缓存复用、推测解码等），但会占用额外磁盘空间。\n选择「使用 Ollama API」：不复制模型文件，直接通过 Ollama 服务调用模型，不占用额外空间，但功能受 Ollama 服务限制。",
+            "The following {count} model(s) cannot be hard-linked (source and destination are on different disk volumes): {1}\n\nHard links use no extra disk space; copying needs about {total_mb} MB.\n\nChoose \"Copy import\": copy the model files into Chaty's model directory, enabling the full built-in llama.cpp engine (KV cache reuse, speculative decoding, etc.), but using extra disk space.\nChoose \"Use Ollama API\": do not copy the model files, call them through the Ollama service instead, using no extra space, but with the limitations of the Ollama service.",
             count, names_str, total_mb
         );
 
