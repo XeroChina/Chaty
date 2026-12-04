@@ -1648,42 +1648,121 @@ pub async fn ollama_models() -> Result<Vec<ModelEntry>, String> {
 pub struct OllamaImport {
     pub imported: Vec<ModelEntry>,
     pub failed: Vec<String>,
+    /// Models the user chose to leave in Ollama's store and call through the
+    /// API instead of copying into Chaty's model folder.
+    pub skipped: Vec<String>,
 }
 
 /// Link the chat models Ollama has already downloaded into Chaty's models
 /// folder as real GGUF files — hard links, so nothing is copied — and the
 /// built-in llama.cpp engine loads them with its own tuning: KV reuse,
 /// speculative decoding, the context it settles on.
+///
+/// When a hard link can't be created (source and destination on different
+/// volumes), the user is asked whether to copy the files or leave them in
+/// Ollama's store and call them through the API.
 #[tauri::command]
 pub async fn import_ollama_models(app: tauri::AppHandle) -> Result<OllamaImport, String> {
     let dest = models_write_dir(&app)?;
-    // Hard links are instant; a cross-volume fallback copies gigabytes, so the
-    // work stays off the UI thread.
-    tokio::task::spawn_blocking(move || {
-        let mut imported = Vec::new();
+    // Hard links are instant; the work stays off the UI thread.
+    let first_pass = tokio::task::spawn_blocking(move || {
+        let mut hardlinked = Vec::new();
+        let mut needs_choice = Vec::new();
         let mut failed = Vec::new();
         for m in crate::inference::ollama::scan_store() {
-            match crate::inference::ollama::import_one(&m, &dest) {
-                Ok(Some(main)) => imported.push(ModelEntry {
-                    name: m.name.clone(),
-                    path: main.to_string_lossy().to_string(),
-                    size_mb: Some(m.size_bytes / (1024 * 1024)),
-                    mmproj: None,
-                    format: "gguf",
-                    vision: m.vision,
-                    kind: "chat",
-                    family: None,
-                    missing: Vec::new(),
-                }),
-                // Already linked by an earlier import.
-                Ok(None) => {}
+            use crate::inference::ollama::{import_one, ImportOutcome};
+            match import_one(&m, &dest) {
+                Ok(ImportOutcome::Hardlinked(main)) | Ok(ImportOutcome::AlreadyImported(main)) => {
+                    hardlinked.push((m, main))
+                }
+                Ok(ImportOutcome::NeedsChoice(m)) => needs_choice.push(m),
                 Err(e) => failed.push(format!("{}: {e}", m.name)),
             }
         }
-        Ok(OllamaImport { imported, failed })
+        (hardlinked, needs_choice, failed)
     })
     .await
-    .map_err(|e| trf!("导入任务异常:{e}", "import task failed: {e}"))?
+    .map_err(|e| trf!("导入任务异常:{e}", "import task failed: {e}"))?;
+
+    let (mut hardlinked, needs_choice, mut failed) = first_pass;
+
+    // Models that couldn't be hard-linked: ask the user how to proceed.
+    let mut skipped = Vec::new();
+    if !needs_choice.is_empty() {
+        let count = needs_choice.len();
+        let names: Vec<String> = needs_choice.iter().map(|m| m.name.clone()).collect();
+        let names_str = names.join("、");
+        let total_mb: u64 = needs_choice.iter().map(|m| m.size_bytes).sum::<u64>() / (1024 * 1024);
+
+        let title = trf!("无法创建硬链接", "Cannot hard link");
+        let msg = trf!(
+            "以下 {count} 个模型无法创建硬链接（源文件与目标文件夹不在同一磁盘卷）：{names}\n\n硬链接不占用额外磁盘空间，复制则需要约 {total_mb} MB 额外空间。\n\n选择「复制导入」：将模型文件复制到 Chaty 模型目录，可使用内置 llama.cpp 引擎的全部功能（KV 缓存复用、推测解码等），但会占用额外磁盘空间。\n选择「使用 Ollama API」：不复制模型文件，直接通过 Ollama 服务调用模型，不占用额外空间，但功能受 Ollama 服务限制。",
+            "The following {count} model(s) cannot be hard-linked (source and destination are on different disk volumes): {names}\n\nHard links use no extra disk space; copying needs about {total_mb} MB.\n\nChoose \"Copy import\": copy the model files into Chaty's model directory, enabling the full built-in llama.cpp engine (KV cache reuse, speculative decoding, etc.), but using extra disk space.\nChoose \"Use Ollama API\": do not copy the model files, call them through the Ollama service instead, using no extra space, but with the limitations of the Ollama service.",
+            count, names_str, total_mb
+        );
+
+        use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+        let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
+        let handle = app.clone();
+        handle
+            .dialog()
+            .message(msg)
+            .title(title)
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                trf!("复制导入", "Copy import").into(),
+                trf!("使用 Ollama API", "Use Ollama API").into(),
+            ))
+            .show(move |copy| {
+                let _ = tx.send(copy);
+            });
+
+        // True = user chose to copy; False = use Ollama API (skip)
+        let copy = rx.await.map_err(|_| trf!("对话框已取消", "dialog cancelled"))?;
+
+        if copy {
+            // Second pass: copy the models that couldn't be hard-linked.
+            let copy_dest = models_write_dir(&app)?;
+            let copy_result = tokio::task::spawn_blocking(move || {
+                let mut copied = Vec::new();
+                let mut copy_failed = Vec::new();
+                for m in needs_choice {
+                    use crate::inference::ollama::{import_one_copy};
+                    match import_one_copy(&m, &copy_dest) {
+                        Ok(Some(main)) => copied.push((m, main)),
+                        // Already copied by an earlier attempt.
+                        Ok(None) => {}
+                        Err(e) => copy_failed.push(format!("{}: {e}", m.name)),
+                    }
+                }
+                (copied, copy_failed)
+            })
+            .await
+            .map_err(|e| trf!("复制任务异常:{e}", "copy task failed: {e}"))?;
+
+            let (copied, copy_failed) = copy_result;
+            hardlinked.extend(copied);
+            failed.extend(copy_failed);
+        } else {
+            skipped = names;
+        }
+    }
+
+    let imported = hardlinked
+        .into_iter()
+        .map(|(m, main)| ModelEntry {
+            name: m.name,
+            path: main.to_string_lossy().to_string(),
+            size_mb: Some(m.size_bytes / (1024 * 1024)),
+            mmproj: None,
+            format: "gguf",
+            vision: m.vision,
+            kind: "chat",
+            family: None,
+            missing: Vec::new(),
+        })
+        .collect();
+
+    Ok(OllamaImport { imported, failed, skipped })
 }
 
 /// Permanently delete a GGUF file from the models folder. Guarded three ways:

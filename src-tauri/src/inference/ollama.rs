@@ -345,6 +345,7 @@ impl InferenceBackend for OllamaBackend {
 // ---- the store on disk: reusing what Ollama already downloaded ------------
 
 /// A chat model in Ollama's store, read from its manifest.
+#[derive(Clone)]
 pub struct StoredModel {
     /// As Ollama prints it: "maternion/minicpm5:2b".
     pub name: String,
@@ -413,7 +414,15 @@ fn collect_manifests(dir: &Path, root: &Path, out: &mut Vec<StoredModel>, seen: 
 /// Ollama builds embed the chat template in the GGUF's own metadata instead
 /// of shipping a separate `image.template` layer. A model is a chat model
 /// when either source provides a template; embedding models have neither.
+/// Models whose name says "embedding" are skipped regardless — they answer
+/// nothing when spoken to.
 fn parse_manifest(path: &Path, root: &Path) -> Option<StoredModel> {
+    let name = manifest_name(path)?;
+    // "qwen3-embedding:4b" and friends are embedding models: the GGUF may
+    // carry a `tokenizer.chat_template` key, but the model is not for chat.
+    if name.to_lowercase().contains("embedding") {
+        return None;
+    }
     let v: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
     let mut model_blob = None;
     let mut projector_blob = None;
@@ -440,7 +449,7 @@ fn parse_manifest(path: &Path, root: &Path) -> Option<StoredModel> {
         return None;
     }
     Some(StoredModel {
-        name: manifest_name(path)?,
+        name,
         vision: projector_blob.is_some(),
         model_blob,
         projector_blob,
@@ -451,8 +460,9 @@ fn parse_manifest(path: &Path, root: &Path) -> Option<StoredModel> {
 /// Does this GGUF carry a chat template in its metadata? The header is
 /// `GGUF` + version + tensor count + KV count, then each KV pair is a
 /// length-prefixed key, a value type and the value; scan the keys for
-/// `template` or `chat_template`. Values are skipped by type, so the scan
-/// needs only the metadata section at the file's start, not the weights.
+/// `template`, `chat_template` or `tokenizer.chat_template`. Values are
+/// skipped by type, so the scan needs only the metadata section at the
+/// file's start, not the weights.
 fn gguf_has_chat_template(path: &Path) -> bool {
     let Ok(mut f) = std::fs::File::open(path) else { return false };
     let mut r = std::io::BufReader::new(f);
@@ -489,7 +499,7 @@ fn gguf_metadata_has_chat_template<R: std::io::Read>(r: &mut R) -> bool {
         if r.read_exact(&mut key).is_err() {
             return false;
         }
-        if key == b"template" || key == b"chat_template" {
+        if key == b"template" || key == b"chat_template" || key == b"tokenizer.chat_template" {
             return true;
         }
         if r.read_exact(&mut buf).is_err() {
@@ -553,18 +563,73 @@ fn manifest_name(path: &Path) -> Option<String> {
 }
 
 /// A model tag as a folder name: Windows has no `:` or `/`.
-fn folder_name(name: &str) -> String {
+pub fn folder_name(name: &str) -> String {
     name.chars()
         .map(|c| if matches!(c, ':' | '/' | '\\' | '<' | '>' | '"' | '|' | '?' | '*') { '-' } else { c })
         .collect()
 }
 
+/// How one model ended up after an import attempt.
+#[derive(Debug)]
+pub enum ImportOutcome {
+    /// Hard-linked into the models folder — no extra disk space used.
+    Hardlinked(PathBuf),
+    /// An earlier import already put it there (path is where it lives).
+    AlreadyImported(PathBuf),
+    /// A hard link could not be created (source and destination are on
+    /// different volumes, or the filesystem doesn't support it). The caller
+    /// decides whether to copy or use the Ollama API instead.
+    NeedsChoice(StoredModel),
+}
+
 /// Link one stored model into `dest` as `<folder>/<folder>.gguf` (plus
-/// `mmproj.gguf` when there is a projector) — the layout the built-in llama.cpp
-/// engine and the picker both read. Hard links, so nothing is copied and no
-/// second copy sits on disk; a cross-volume destination falls back to a copy.
-/// `Ok(None)` when an earlier import already put it there.
-pub fn import_one(m: &StoredModel, dest: &Path) -> Result<Option<PathBuf>> {
+/// `mmproj.gguf` when there is a projector) — the layout the built-in
+/// llama.cpp engine and the picker both read. Only hard links are tried:
+/// they are instant and use no extra disk space when the source and
+/// destination are on the same volume. When they are not, the caller gets
+/// [`ImportOutcome::NeedsChoice`] and decides whether to copy or skip.
+pub fn import_one(m: &StoredModel, dest: &Path) -> Result<ImportOutcome> {
+    let folder = folder_name(&m.name);
+    let dir = dest.join(&folder);
+    let main = dir.join(format!("{folder}.gguf"));
+    if main.exists() {
+        return Ok(ImportOutcome::AlreadyImported(main));
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| {
+        anyhow::anyhow!(trf!(
+            "无法创建模型文件夹 {}:{e}",
+            "could not create the model folder {}: {e}",
+            dir.display()
+        ))
+    })?;
+    if std::fs::hard_link(&m.model_blob, &main).is_err() {
+        // Hard link failed — likely cross-volume. The caller prompts the
+        // user for a copy or Ollama-API decision.
+        return Ok(ImportOutcome::NeedsChoice(m.clone()));
+    }
+    if let Some(projector) = &m.projector_blob {
+        let target = dir.join("mmproj.gguf");
+        if !target.exists() {
+            if std::fs::hard_link(projector, &target).is_err() {
+                // The projector is a small file; a copy is acceptable here
+                // without asking, since the main weights are already linked.
+                std::fs::copy(projector, &target).map_err(|e| {
+                    anyhow::anyhow!(trf!(
+                        "无法写入 {}:{e}",
+                        "could not write {}: {e}",
+                        target.display()
+                    ))
+                })?;
+            }
+        }
+    }
+    Ok(ImportOutcome::Hardlinked(main))
+}
+
+/// Copy one stored model into `dest` — the fallback when a hard link is not
+/// possible and the user has chosen to copy. Mirrors [`import_one`] but
+/// uses `std::fs::copy` instead of `std::fs::hard_link`.
+pub fn import_one_copy(m: &StoredModel, dest: &Path) -> Result<Option<PathBuf>> {
     let folder = folder_name(&m.name);
     let dir = dest.join(&folder);
     let main = dir.join(format!("{folder}.gguf"));
@@ -578,25 +643,26 @@ pub fn import_one(m: &StoredModel, dest: &Path) -> Result<Option<PathBuf>> {
             dir.display()
         ))
     })?;
-    link_or_copy(&m.model_blob, &main)?;
+    std::fs::copy(&m.model_blob, &main).map_err(|e| {
+        anyhow::anyhow!(trf!(
+            "无法写入 {}:{e}",
+            "could not write {}: {e}",
+            main.display()
+        ))
+    })?;
     if let Some(projector) = &m.projector_blob {
         let target = dir.join("mmproj.gguf");
         if !target.exists() {
-            link_or_copy(projector, &target)?;
+            std::fs::copy(projector, &target).map_err(|e| {
+                anyhow::anyhow!(trf!(
+                    "无法写入 {}:{e}",
+                    "could not write {}: {e}",
+                    target.display()
+                ))
+            })?;
         }
     }
     Ok(Some(main))
-}
-
-/// A hard link, free of permissions and of extra space on the same volume; a
-/// copy when the destination is on another one.
-fn link_or_copy(from: &Path, to: &Path) -> Result<()> {
-    if std::fs::hard_link(from, to).is_ok() {
-        return Ok(());
-    }
-    std::fs::copy(from, to)
-        .map(|_| ())
-        .map_err(|e| anyhow::anyhow!(trf!("无法写入 {}:{e}", "could not write {}: {e}", to.display())))
 }
 
 #[cfg(test)]
@@ -666,6 +732,24 @@ mod tests {
         v.extend_from_slice(b"template");
         v.extend_from_slice(&8u32.to_le_bytes()); // value type: string
         v.extend_from_slice(&13u64.to_le_bytes()); // string length
+        v.extend_from_slice(b"<|im_start|>role");
+        assert!(super::gguf_metadata_has_chat_template(&mut Cursor::new(v)));
+    }
+
+    #[test]
+    fn a_gguf_with_a_tokenizer_chat_template_is_a_chat_model() {
+        // Newer Ollama GGUFs carry the template under `tokenizer.chat_template`
+        // rather than a bare `template` or `chat_template` key.
+        let key = b"tokenizer.chat_template";
+        let mut v = Vec::new();
+        v.extend_from_slice(b"GGUF");
+        v.extend_from_slice(&3u32.to_le_bytes());
+        v.extend_from_slice(&0u64.to_le_bytes());
+        v.extend_from_slice(&1u64.to_le_bytes());
+        v.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        v.extend_from_slice(key);
+        v.extend_from_slice(&8u32.to_le_bytes());
+        v.extend_from_slice(&13u64.to_le_bytes());
         v.extend_from_slice(b"<|im_start|>role");
         assert!(super::gguf_metadata_has_chat_template(&mut Cursor::new(v)));
     }

@@ -568,6 +568,7 @@ export const T = {
   importOllamaDone: { zh: "已导入 {n} 个 Ollama 模型", en: "Imported {n} Ollama model(s)", pt: "{n} modelo(s) do Ollama importado(s)" },
   importOllamaNone: { zh: "Ollama 里没有可导入的聊天模型", en: "No chat models to import from Ollama", pt: "Nenhum modelo de conversa para importar do Ollama" },
   importOllamaFailed: { zh: "导入失败:{msg}", en: "Import failed: {msg}", pt: "Falha na importação: {msg}" },
+  importOllamaSkipped: { zh: "以下模型未复制，将通过 Ollama API 使用:{msg}", en: "The following models were not copied and will be used via the Ollama API: {msg}", pt: "Os seguintes modelos não foram copiados e serão usados via API do Ollama: {msg}" },
   noModelsFound: { zh: "models 文件夹中暂无模型", en: "No models in the models folder", pt: "Nenhum modelo na pasta models" },
   refreshModels: { zh: "刷新列表", en: "Refresh", pt: "Atualizar" },
   // command palette (⌘K)

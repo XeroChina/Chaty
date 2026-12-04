@@ -2287,10 +2287,14 @@ export default function App() {
       await refreshModels();
       if (r.failed.length > 0) {
         showNotice("error", t("importOllamaFailed", { msg: r.failed.join("; ") }));
-      } else if (r.imported.length === 0) {
+      } else if (r.imported.length === 0 && r.skipped.length === 0) {
         showNotice("info", t("importOllamaNone"));
       } else {
-        showNotice("info", t("importOllamaDone", { n: String(r.imported.length) }));
+        const parts: string[] = [t("importOllamaDone", { n: String(r.imported.length) })];
+        if (r.skipped.length > 0) {
+          parts.push(t("importOllamaSkipped", { msg: r.skipped.join("、") }));
+        }
+        showNotice("info", parts.join("  "));
       }
     } catch (e) {
       console.error(e);

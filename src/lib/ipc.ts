@@ -1751,6 +1751,8 @@ export interface OllamaImport {
   imported: ModelEntry[];
   /** "name: reason" for each model that could not be linked. */
   failed: string[];
+  /** Model names the user chose to leave in Ollama and call through the API. */
+  skipped: string[];
 }
 
 /** Link the chat models Ollama already downloaded into the models folder as
